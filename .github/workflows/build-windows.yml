@@ -1,0 +1,90 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack uploaded zip (if the files were uploaded as a .zip)
+        shell: pwsh
+        run: |
+          $name = git log --diff-filter=AM --name-only --pretty=format: -- "*.zip" | Where-Object { $_ } | Select-Object -First 1
+          if ($name -and (Test-Path $name)) {
+            Expand-Archive -Path $name -DestinationPath . -Force
+            Write-Host "Unpacked $name"
+          }
+          if (-not (Test-Path photo_collage.py)) {
+            $f = Get-ChildItem -Recurse -Filter photo_collage.py | Select-Object -First 1
+            if ($f) { Copy-Item "$($f.DirectoryName)\*" . -Recurse -Force }
+          }
+          if (-not (Test-Path photo_collage.py)) { throw "photo_collage.py not found - upload the zip contents to the repository root." }
+
+      - name: Set version and update repository
+        shell: pwsh
+        run: |
+          $ver = "1.0.${{ github.run_number }}"
+          $repo = "${{ github.repository }}"
+          $lines = Get-Content app_info.py | ForEach-Object {
+            if ($_ -match '^APP_VERSION') { "APP_VERSION = `"$ver`"" }
+            elseif ($_ -match '^UPDATE_REPO') { "UPDATE_REPO = `"$repo`"" }
+            else { $_ }
+          }
+          Set-Content -Path app_info.py -Value $lines -Encoding utf8
+          "APP_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-Content app_info.py
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pillow pyinstaller
+          choco install tesseract innosetup -y --no-progress
+
+      - name: Add Tesseract language data (English, Hindi)
+        shell: pwsh
+        run: |
+          $td = "C:\Program Files\Tesseract-OCR\tessdata"
+          foreach ($l in "eng","hin","osd") {
+            if (-not (Test-Path "$td\$l.traineddata")) {
+              Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata/raw/main/$l.traineddata" -OutFile "$td\$l.traineddata"
+            }
+          }
+
+      - name: Build PhotoCollage.exe
+        shell: pwsh
+        run: python -m PyInstaller --noconfirm --onefile --windowed --icon icon.ico --add-data "icon.png;." --name PhotoCollage photo_collage.py
+
+      - name: Bundle Tesseract
+        shell: pwsh
+        run: xcopy "C:\Program Files\Tesseract-OCR" build_tess\ /E /I /Q /Y
+
+      - name: Build single-file installer
+        shell: pwsh
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$env:APP_VER" installer.iss'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoCollage_Setup
+          path: Output/PhotoCollage_Setup.exe
+
+      - name: Publish release (this is what the app's updater reads)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VER }}
+          name: Photo Collage Maker ${{ env.APP_VER }}
+          files: Output/PhotoCollage_Setup.exe
